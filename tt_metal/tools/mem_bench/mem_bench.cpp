@@ -23,7 +23,9 @@
 #include "device_utils.hpp"
 #include "perf/perf_contract_benchmark.hpp"
 #include "host_utils.hpp"
+#include "impl/context/metal_context.hpp"
 #include "impl/program/program_impl.hpp"
+#include <llrt/tt_cluster.hpp>
 #include "tt-metalium/workload/program.hpp"
 #include "tt_metal/impl/dispatch/util/size_literals.hpp"
 #include "tt_metal/impl/dispatch/vector_aligned.hpp"
@@ -437,6 +439,51 @@ TestResult mem_bench_copy_with_read_and_write_kernel(benchmark::State& state) {
     return results;
 }
 
+// Host writes into one DRAM view through Cluster::write_dram_vec. No device kernel runs.
+// With Relaxed ordering, Cluster sends chunks of 64 KB or more through PCIe DMA and smaller chunks through MMIO.
+// Reports host bw.
+TestResult mem_bench_host_write_dram(benchmark::State& state) {
+    TestResult results;
+    auto device_ids = get_device_ids_for_single_device(g_user_device_id);
+    auto devices = distributed::MeshDevice::create_unit_meshes(device_ids);
+    const uint32_t device_id = device_ids.empty() ? 0 : device_ids[0];
+    distributed::MeshDevice* device = devices[device_id].get();
+    const uint32_t total_size = state.range(0);
+    const uint32_t chunk_size = state.range(1);
+    constexpr int dram_view = 0;
+
+    // tt-metal reserves the DRAM below the allocator base, so the writes stay in the allocatable range of one bank.
+    const DeviceAddr region_base = device->allocator()->get_base_allocator_addr(HalMemType::DRAM);
+    const DeviceAddr region_end = region_base + device->allocator()->get_bank_size(BufferType::DRAM);
+
+    auto src_data = generate_random_src_data(total_size);
+    const auto* src_bytes = reinterpret_cast<const uint8_t*>(src_data.data());
+    const auto& cluster = MetalContext::instance().get_cluster();
+
+    for ([[maybe_unused]] auto _ : state) {
+        DeviceAddr dst_addr = region_base;
+        const double start_timestamp = get_current_time_seconds();
+        for (uint64_t offset = 0; offset < total_size; offset += chunk_size) {
+            if (dst_addr + chunk_size > region_end) {
+                dst_addr = region_base;
+            }
+            cluster.write_dram_vec(
+                src_bytes + offset, chunk_size, device_id, dram_view, dst_addr, tt::umd::IoOrdering::Relaxed);
+            dst_addr += chunk_size;
+        }
+        // Relaxed writes are not acknowledged. The barrier makes the time include the arrival of all data in DRAM.
+        cluster.dram_barrier(device_id);
+        const double elapsed_s = get_current_time_seconds() - start_timestamp;
+
+        results.host_bytes_processed += total_size;
+        results.host_time_elapsed += elapsed_s;
+        state.SetIterationTime(elapsed_s);
+    }
+
+    state.SetBytesProcessed(static_cast<int64_t>(total_size) * state.iterations());
+    return results;
+}
+
 void global_bench_args(benchmark::internal::Benchmark* b) { b->UseManualTime()->Iterations(5); }
 
 void register_basic_benchmark_suite() {
@@ -521,6 +568,14 @@ void register_full_benchmark_suite() {
             {32_KB},
             {1, 2},
         });
+    // 32 KB chunks go through MMIO. 64 KB and 1 MB chunks go through PCIe DMA when DMA is available.
+    ::benchmark::RegisterBenchmark("Host Writing Device DRAM", mem_bench_host_write_dram)
+        ->Apply(global_bench_args)
+        ->ArgNames({"size", "page_size"})
+        ->ArgsProduct({
+            {1_GB},
+            {32_KB, 64_KB, 1_MB},
+        });
 }
 
 void print_help() {
@@ -529,7 +584,9 @@ void print_help() {
     std::cout << "          [--full] Run all tests\n";
     std::cout << "          [--device-id=<id>] Use specific device ID instead of auto-selection\n";
     std::cout << "\nCounters\n";
-    std::cout << "          bytes_per_second: Aggregate Host copy to hugepage bandwidth. 0 if not measured.\n";
+    std::cout
+        << "          bytes_per_second: Aggregate host write bandwidth, to the hugepage or to device DRAM. 0 if not "
+           "measured.\n";
     std::cout << "          dev_bw: Average single device core PCIe r/w bandwidth. 0 if not measured.\n";
     std::cout << "          kernel_0: Single core PCIe r/w bandwidth. 0 if not measured.\n";
 }
